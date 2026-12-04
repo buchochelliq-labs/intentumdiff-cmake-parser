@@ -5,8 +5,8 @@
 
 use intentumdiff_plugin_sdk::{
     cst::CstNode,
-    ts_convert::{convert_semantic, node_to_cst},
     tree::SemanticNodeBuilder,
+    ts_convert::{convert_semantic, node_to_cst},
 };
 
 wit_bindgen::generate!({
@@ -141,8 +141,9 @@ fn label_for(node: &CstNode) -> String {
     }
     match node.node_type.as_str() {
         "normal_command" => command_identity(node).unwrap_or_else(|| node.node_type.clone()),
-        "function_def" => definition_name(node, "function_command")
-            .unwrap_or_else(|| node.node_type.clone()),
+        "function_def" => {
+            definition_name(node, "function_command").unwrap_or_else(|| node.node_type.clone())
+        }
         "macro_def" => {
             definition_name(node, "macro_command").unwrap_or_else(|| node.node_type.clone())
         }
@@ -158,10 +159,20 @@ fn label_for(node: &CstNode) -> String {
 /// with a MISSING `)`), as (label, start_line, start_col, end_line, end_col). Only MISSING
 /// tokens count: tree-sitter-cmake also raises ERROR on some valid CMake (bracket comments,
 /// parentheses in `$ENV{}`), so ERROR recovery stays silent as before.
+///
+/// A MISSING `}` that closes a variable reference is not counted either. CMake's file lexer
+/// has no variable references: `$ENV{e(x)}` is argument text whose parentheses nest, and an
+/// unclosed reference fails only when the argument is evaluated at configure time (RunCMake
+/// ParenInENV).
 type SyntaxError = (String, u32, u32, u32, u32);
 
+const VARIABLE_REFERENCES: &[&str] = &["normal_var", "env_var", "cache_var"];
+
 fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SyntaxError> {
-    if node.is_missing() {
+    let closes_reference = node
+        .parent()
+        .is_some_and(|parent| VARIABLE_REFERENCES.contains(&parent.kind()));
+    if node.is_missing() && !closes_reference {
         let (start, end) = (node.start_position(), node.end_position());
         return Some((
             format!("missing {}", node.kind()),
@@ -239,9 +250,10 @@ fn process_impl(source: &str) -> String {
         Err(err) => return format!(r#"{{"error":"{}"}}"#, err),
     };
     let mut memo = std::collections::HashMap::new();
-    let mut node = convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
-        SemanticNodeBuilder::new("0", "source_file", LANGUAGE_ID, 0, 0, 0, 0, "0").build()
-    });
+    let mut node =
+        convert_semantic(&cst, "0", &mut memo, &is_semantic, &label_for).unwrap_or_else(|| {
+            SemanticNodeBuilder::new("0", "source_file", LANGUAGE_ID, 0, 0, 0, 0, "0").build()
+        });
     // An input tree-sitter could only finish by inserting a MISSING token (an unterminated
     // `message(`) must reach the host as a parse error, not as a clean tree: report it as an
     // ERROR node.
@@ -249,8 +261,10 @@ fn process_impl(source: &str) -> String {
         if !contains_error(&node) {
             let id = format!("{}.{}", node.id, node.children.len());
             node.children.push(
-                SemanticNodeBuilder::new(id, "ERROR", label, start_line, start_col, end_line, end_col, "")
-                    .build(),
+                SemanticNodeBuilder::new(
+                    id, "ERROR", label, start_line, start_col, end_line, end_col, "",
+                )
+                .build(),
             );
         }
     }
@@ -371,7 +385,10 @@ mod tests {
             let root: SemanticNode = serde_json::from_str(&first).unwrap();
             let mut commands = Vec::new();
             labels_by_type(&root, "normal_command", &mut commands);
-            assert!(!commands.is_empty(), "{source:?}: commands dropped: {first}");
+            assert!(
+                !commands.is_empty(),
+                "{source:?}: commands dropped: {first}"
+            );
         }
     }
 
@@ -401,7 +418,11 @@ mod tests {
         unsafe {
             let state = tree_sitter_cmake_external_scanner_create();
             assert!(!state.is_null());
-            assert_eq!(((*state).level, (*state).token), (0, LINE_COMMENT), "create");
+            assert_eq!(
+                ((*state).level, (*state).token),
+                (0, LINE_COMMENT),
+                "create"
+            );
             (*state).level = 3;
             (*state).token = 0;
             tree_sitter_cmake_external_scanner_deserialize(state, std::ptr::null(), 0);
@@ -433,6 +454,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_variable_reference_is_not_a_file_syntax_error() {
+        // RunCMake ParenInENV: CMake's file lexer has no variable references, so
+        // `$ENV{e(x)}` is argument text whose parentheses nest; only evaluating it at
+        // configure time fails. tree-sitter-cmake closes the reference with a MISSING `}`,
+        // which must not turn the valid file into a parse error. An unterminated call
+        // still is one.
+        for valid in [
+            "set(\"ENV{e(x)}\" value)\nmessage(-->$ENV{e(x)}<--)\n",
+            "message(${a(b)})\n",
+            "message($CACHE{a(b)})\n",
+        ] {
+            let root: SemanticNode = serde_json::from_str(&process_impl(valid)).unwrap();
+            let mut errors = Vec::new();
+            labels_by_type(&root, "ERROR", &mut errors);
+            assert!(errors.is_empty(), "{valid:?}: {errors:?}");
+        }
+        let root: SemanticNode =
+            serde_json::from_str(&process_impl("message(-->$ENV{e(x)}<--\n")).unwrap();
+        let mut errors = Vec::new();
+        labels_by_type(&root, "ERROR", &mut errors);
+        assert_eq!(errors, vec!["missing )".to_string()]);
+    }
+
+    #[test]
     fn a_mismatched_close_inside_a_bracket_does_not_hide_the_real_close() {
         // RunCMake BracketComment3: `#]=]]` closes a level-0 `#[[` bracket comment; the
         // command after it must be parsed, and the file is valid (no ERROR node).
@@ -459,21 +504,50 @@ mod tests {
         // inner whitespace and the text around an escape sequence never reached the tree;
         // `" "` -> `"  "` and `"a \${v} 4"` -> `"a \${v} 5"` diffed as style-only.
         let cases = [
-            ("message(a \" \" b)\n", "message(a \"  \" b)\n", "\" \"", "\"  \""),
-            ("message(\"a \\${v} 4\")\n", "message(\"a \\${v} 5\")\n", "\"a \\${v} 4\"", "\"a \\${v} 5\""),
+            (
+                "message(a \" \" b)\n",
+                "message(a \"  \" b)\n",
+                "\" \"",
+                "\"  \"",
+            ),
+            (
+                "message(\"a \\${v} 4\")\n",
+                "message(\"a \\${v} 5\")\n",
+                "\"a \\${v} 4\"",
+                "\"a \\${v} 5\"",
+            ),
             ("set(x a\\;b)\n", "set(x c\\;b)\n", "a\\;b", "c\\;b"),
-            ("set(x \"q${Y}r\")\n", "set(x \"q${Y}s\")\n", "\"q${Y}r\"", "\"q${Y}s\""),
-            ("set(x [=[ z ]=])\n", "set(x [=[  z ]=])\n", "[=[ z ]=]", "[=[  z ]=]"),
+            (
+                "set(x \"q${Y}r\")\n",
+                "set(x \"q${Y}s\")\n",
+                "\"q${Y}r\"",
+                "\"q${Y}s\"",
+            ),
+            (
+                "set(x [=[ z ]=])\n",
+                "set(x [=[  z ]=])\n",
+                "[=[ z ]=]",
+                "[=[  z ]=]",
+            ),
         ];
         for (old, new, old_arg, new_arg) in cases {
             let (old_labels, old_hash) = arguments(old);
             let (new_labels, new_hash) = arguments(new);
-            assert!(old_labels.iter().any(|l| l == old_arg), "{old:?}: {old_labels:?}");
-            assert!(new_labels.iter().any(|l| l == new_arg), "{new:?}: {new_labels:?}");
+            assert!(
+                old_labels.iter().any(|l| l == old_arg),
+                "{old:?}: {old_labels:?}"
+            );
+            assert!(
+                new_labels.iter().any(|l| l == new_arg),
+                "{new:?}: {new_labels:?}"
+            );
             assert_ne!(old_hash, new_hash, "{old:?} -> {new:?}");
         }
         // Whitespace BETWEEN arguments is still trivia.
-        assert_eq!(arguments("message(a  \"x y\"   b)\n"), arguments("message(a \"x y\" b)\n"));
+        assert_eq!(
+            arguments("message(a  \"x y\"   b)\n"),
+            arguments("message(a \"x y\" b)\n")
+        );
     }
 
     #[test]
@@ -483,4 +557,3 @@ mod tests {
         assert_ne!(old.structural_hash, new.structural_hash);
     }
 }
-
