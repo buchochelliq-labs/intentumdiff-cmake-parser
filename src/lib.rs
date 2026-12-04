@@ -179,6 +179,42 @@ fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SyntaxError> {
     children.into_iter().find_map(first_syntax_error)
 }
 
+/// Byte offset of each line start, so a CST position (0-based row, byte column) maps back to
+/// the source.
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+        .collect()
+}
+
+fn byte_offset(starts: &[usize], line: u32, col: u32) -> Option<usize> {
+    starts.get(line as usize).map(|start| start + col as usize)
+}
+
+/// An argument is its exact source text: quotes, brackets, inner whitespace and escape
+/// sequences included. tree-sitter-cmake keeps the literal text of quoted and unquoted
+/// arguments in HIDDEN tokens (`_quoted_text`, `_unquoted_text`), which the named-only CST
+/// drops, so `"a \${v} 4"` kept only its `\$` escape and `" "` kept a blank leaf: the
+/// value CMake sees was missing from the label and the hash (cmake-parser#5). Each
+/// `argument` therefore becomes a leaf carrying its whole span. Its children (quoted/
+/// bracket/unquoted forms, variable refs, escapes) are never semantic, so the emitted tree
+/// keeps its shape.
+fn keep_exact_argument_text(node: &mut CstNode, source: &str, starts: &[usize]) {
+    if node.node_type == "argument" {
+        let span = byte_offset(starts, node.start_line, node.start_col)
+            .zip(byte_offset(starts, node.end_line, node.end_col))
+            .and_then(|(start, end)| source.get(start..end));
+        if let Some(text) = span {
+            node.text = Some(text.chars().take(4096).collect());
+            node.children.clear();
+            return;
+        }
+    }
+    for child in &mut node.children {
+        keep_exact_argument_text(child, source, starts);
+    }
+}
+
 fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_cmake::LANGUAGE.into();
@@ -188,7 +224,9 @@ fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> 
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "tree-sitter failed to parse CMake".to_string())?;
-    Ok((node_to_cst(tree.root_node(), source.as_bytes()), first_syntax_error(tree.root_node())))
+    let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
+    keep_exact_argument_text(&mut cst, source, &line_starts(source));
+    Ok((cst, first_syntax_error(tree.root_node())))
 }
 
 fn contains_error(node: &intentumdiff_plugin_sdk::tree::SemanticNode) -> bool {
@@ -406,6 +444,36 @@ mod tests {
         let mut errors = Vec::new();
         labels_by_type(&root, "ERROR", &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn arguments(source: &str) -> (Vec<String>, String) {
+        let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+        let mut labels = Vec::new();
+        labels_by_type(&root, "argument", &mut labels);
+        (labels, root.structural_hash)
+    }
+
+    #[test]
+    fn quoted_arguments_keep_their_exact_content() {
+        // cmake-parser#5: the text of a quoted argument lives in hidden grammar tokens, so
+        // inner whitespace and the text around an escape sequence never reached the tree;
+        // `" "` -> `"  "` and `"a \${v} 4"` -> `"a \${v} 5"` diffed as style-only.
+        let cases = [
+            ("message(a \" \" b)\n", "message(a \"  \" b)\n", "\" \"", "\"  \""),
+            ("message(\"a \\${v} 4\")\n", "message(\"a \\${v} 5\")\n", "\"a \\${v} 4\"", "\"a \\${v} 5\""),
+            ("set(x a\\;b)\n", "set(x c\\;b)\n", "a\\;b", "c\\;b"),
+            ("set(x \"q${Y}r\")\n", "set(x \"q${Y}s\")\n", "\"q${Y}r\"", "\"q${Y}s\""),
+            ("set(x [=[ z ]=])\n", "set(x [=[  z ]=])\n", "[=[ z ]=]", "[=[  z ]=]"),
+        ];
+        for (old, new, old_arg, new_arg) in cases {
+            let (old_labels, old_hash) = arguments(old);
+            let (new_labels, new_hash) = arguments(new);
+            assert!(old_labels.iter().any(|l| l == old_arg), "{old:?}: {old_labels:?}");
+            assert!(new_labels.iter().any(|l| l == new_arg), "{new:?}: {new_labels:?}");
+            assert_ne!(old_hash, new_hash, "{old:?} -> {new:?}");
+        }
+        // Whitespace BETWEEN arguments is still trivia.
+        assert_eq!(arguments("message(a  \"x y\"   b)\n"), arguments("message(a \"x y\" b)\n"));
     }
 
     #[test]
