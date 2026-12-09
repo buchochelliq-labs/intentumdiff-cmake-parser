@@ -326,6 +326,31 @@ export!(CmakeParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        CmakeParser::process(source.to_string(), "cmake".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        CmakeParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("CMakeLists.txt", "", "cmake"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "cmake",
+        language_ids: ["cmake"],
+        samples: [
+            &CmakeParser::example("cmake".to_string()).old,
+            &CmakeParser::example("cmake".to_string()).new,
+        ],
+        exported_grammar_id: CmakeParser::grammar_id,
+        exported_language_ids: CmakeParser::language_ids,
+    }
     use intentumdiff_plugin_sdk::tree::SemanticNode;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, out: &mut Vec<String>) {
