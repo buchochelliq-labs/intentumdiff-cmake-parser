@@ -211,6 +211,40 @@ fn first_detached_parenthesis(node: tree_sitter::Node<'_>) -> Option<SyntaxError
     children.into_iter().find_map(first_detached_parenthesis)
 }
 
+/// A bracket comment with no closing bracket of its own length after it (`#[=[ a ]]`), which
+/// CMake reads to the end of the file (RunCMake UnterminatedBracketComment). The source decides:
+/// the grammar also finds no end for some comments that have one (`#[=[ a ]==]=]`).
+fn first_open_comment(node: tree_sitter::Node<'_>, source: &str) -> Option<SyntaxError> {
+    if matches!(node.kind(), "bracket_comment" | "bracket_comment_open") {
+        let text = source.get(node.start_byte()..)?.strip_prefix("#[")?;
+        let equals = text.len() - text.trim_start_matches('=').len();
+        let close = format!("]{}]", "=".repeat(equals));
+        let (start, end) = (node.start_position(), node.end_position());
+        return (!text.contains(&close)).then(|| {
+            (
+                "unterminated bracket comment".to_string(),
+                start.row as u32,
+                start.column as u32,
+                end.row as u32,
+                end.column as u32,
+            )
+        });
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .find_map(|child| first_open_comment(child, source))
+}
+
+/// A NUL, at which CMake stops reading (RunCMake NullTerminatedArgument).
+fn first_nul(source: &str) -> Option<SyntaxError> {
+    let before = &source[..source.find('\0')?];
+    let row = before.matches('\n').count() as u32;
+    let col = (before.len() - before.rfind('\n').map_or(0, |i| i + 1)) as u32;
+    Some(("NUL character".to_string(), row, col, row, col + 1))
+}
+
 /// Byte offset of each line start, so a CST position (0-based row, byte column) maps back to
 /// the source.
 fn line_starts(source: &str) -> Vec<usize> {
@@ -259,7 +293,9 @@ fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> 
     let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
     keep_exact_argument_text(&mut cst, source, &line_starts(source));
     let error = first_syntax_error(tree.root_node())
-        .or_else(|| first_detached_parenthesis(tree.root_node()));
+        .or_else(|| first_detached_parenthesis(tree.root_node()))
+        .or_else(|| first_open_comment(tree.root_node(), source))
+        .or_else(|| first_nul(source));
     Ok((cst, error))
 }
 
@@ -490,6 +526,9 @@ mod tests {
             "message\n  (\"Example Message\")\n",
             "if(A)\n  message\n(a)\nendif()\n",
             "if\n(A)\nendif()\n",
+            "#[=[\n#]]\n",
+            "#[[ a\nmessage(b)\n",
+            "set(A\n b\0c)\n",
         ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(invalid)).unwrap();
             let mut errors = Vec::new();
@@ -502,6 +541,9 @@ mod tests {
             "message(${var})\n",
             "message (\n  a\n  (b)\n)\n",
             "if (A\n  AND (B))\nendif ()\n",
+            "#[=[ a ]] ]=]\nmessage(a) #[[ b ]]\n",
+            "#[a] b\n#[== c\nmessage(a)\n",
+            "#[=[\n#]]\nmessage(a)\n#]==]=]\nmessage(b)\n",
         ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(valid)).unwrap();
             let mut errors = Vec::new();
