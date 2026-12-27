@@ -3,6 +3,8 @@
 //! keeps the target name in the identity so editing its sources pairs under the
 //! target; function/macro definitions are labeled by their defined name.
 
+mod list_file;
+
 use intentumdiff_plugin_sdk::{
     cst::CstNode,
     tree::SemanticNodeBuilder,
@@ -190,6 +192,22 @@ fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SyntaxError> {
     children.into_iter().find_map(first_syntax_error)
 }
 
+/// Where CMake itself would stop reading the file.
+fn file_error(source: &str) -> Option<SyntaxError> {
+    let (why, start, end) = list_file::first_error(source)?;
+    let position = |offset: usize| {
+        let before = &source.as_bytes()[..offset];
+        let row = before.iter().filter(|b| **b == b'\n').count();
+        let line = before
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |n| n + 1);
+        (row as u32, (offset - line) as u32)
+    };
+    let (start, end) = (position(start), position(end));
+    Some((why.to_string(), start.0, start.1, end.0, end.1))
+}
+
 /// Byte offset of each line start, so a CST position (0-based row, byte column) maps back to
 /// the source.
 fn line_starts(source: &str) -> Vec<usize> {
@@ -216,12 +234,17 @@ fn keep_exact_argument_text(node: &mut CstNode, source: &str, starts: &[usize]) 
             .zip(byte_offset(starts, node.end_line, node.end_col))
             .and_then(|(start, end)| source.get(start..end));
         if let Some(text) = span {
-            node.text = Some(text.chars().take(4096).collect());
+            node.text = Some(text.to_string());
             node.children.clear();
             return;
         }
     }
+    // CMake ignores the case of a command's name.
+    let is_command = node.node_type.ends_with("_command");
     for child in &mut node.children {
+        if is_command && child.is_leaf() && child.node_type != "argument_list" {
+            child.text = child.text.take().map(|text| text.to_ascii_lowercase());
+        }
         keep_exact_argument_text(child, source, starts);
     }
 }
@@ -237,7 +260,8 @@ fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> 
         .ok_or_else(|| "tree-sitter failed to parse CMake".to_string())?;
     let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
     keep_exact_argument_text(&mut cst, source, &line_starts(source));
-    Ok((cst, first_syntax_error(tree.root_node())))
+    let error = first_syntax_error(tree.root_node()).or_else(|| file_error(source));
+    Ok((cst, error))
 }
 
 fn contains_error(node: &intentumdiff_plugin_sdk::tree::SemanticNode) -> bool {
@@ -392,6 +416,47 @@ mod tests {
         );
     }
 
+    fn root_hash(source: &str) -> String {
+        let root: SemanticNode = serde_json::from_str(&process_impl(source)).unwrap();
+        assert!(!contains_error(&root), "{source}");
+        root.structural_hash
+    }
+
+    #[test]
+    fn spellings_that_mean_the_same_give_the_same_tree() {
+        for (a, b) in [
+            ("MESSAGE(a)\n", "message(a)\n"),
+            ("IF(a)\nELSE()\nENDIF()\n", "if(a)\nelse()\nendif()\n"),
+            (
+                "Function(f)\nEndFunction()\n",
+                "function(f)\nendfunction()\n",
+            ),
+        ] {
+            assert_eq!(root_hash(a), root_hash(b), "{a}");
+        }
+        for (a, b) in [
+            ("message(A)\n", "message(a)\n"),
+            (
+                "function(F)\nendfunction()\n",
+                "function(f)\nendfunction()\n",
+            ),
+            ("set(a [[a;b]])\n", "set(a a;b)\n"),
+        ] {
+            assert_ne!(root_hash(a), root_hash(b), "{a}");
+        }
+    }
+
+    #[test]
+    fn an_edit_far_into_a_long_argument_is_not_lost() {
+        let long = "x".repeat(9000);
+        for (open, close) in [("[[", "]]"), ("\"", "\""), ("", "")] {
+            assert_ne!(
+                root_hash(&format!("set(a {open}{long}1{close})\n")),
+                root_hash(&format!("set(a {open}{long}2{close})\n"))
+            );
+        }
+    }
+
     #[test]
     fn the_same_source_parses_the_same_way_every_time() {
         // cmake-parser#4: the vendored scanner's state started uninitialised, so the FIRST
@@ -464,13 +529,29 @@ mod tests {
         for invalid in [
             "message(\n\n\nmessage(\"Additional message\")\n",
             "set(var \"\\\n\")\nmessage(\n\n\n",
+            "message\n  (\"Example Message\")\n",
+            "if(A)\n  message\n(a)\nendif()\n",
+            "if\n(A)\nendif()\n",
+            "#[=[\n#]]\n",
+            "#[[ a\nmessage(b)\n",
+            "set(A\n b\0c)\n",
         ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(invalid)).unwrap();
             let mut errors = Vec::new();
             labels_by_type(&root, "ERROR", &mut errors);
             assert!(!errors.is_empty(), "{invalid:?}: no ERROR node: {root:?}");
         }
-        for valid in [DEFAULT_OLD, DEFAULT_NEW, "message(${var})\n"] {
+        for valid in [
+            DEFAULT_OLD,
+            DEFAULT_NEW,
+            "message(${var})\n",
+            "set(A \"a\0b\")\n",
+            "message (\n  a\n  (b)\n)\n",
+            "if (A\n  AND (B))\nendif ()\n",
+            "#[=[ a ]] ]=]\nmessage(a) #[[ b ]]\n",
+            "#[a] b\n#[== c\nmessage(a)\n",
+            "#[=[\n#]]\nmessage(a)\n#]==]=]\nmessage(b)\n",
+        ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(valid)).unwrap();
             let mut errors = Vec::new();
             labels_by_type(&root, "ERROR", &mut errors);
