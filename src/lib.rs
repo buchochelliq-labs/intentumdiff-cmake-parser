@@ -190,6 +190,27 @@ fn first_syntax_error(node: tree_sitter::Node<'_>) -> Option<SyntaxError> {
     children.into_iter().find_map(first_syntax_error)
 }
 
+/// A command whose `(` is not on the line of its name (`message\n("a")`). The grammar takes any
+/// white space there, but CMake stops with a parse error (RunCMake CommandError0).
+fn first_detached_parenthesis(node: tree_sitter::Node<'_>) -> Option<SyntaxError> {
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    if node.kind().ends_with("_command") {
+        let open = children.iter().find(|child| child.kind() == "(")?;
+        let (name, start) = (node.start_position(), open.start_position());
+        return (name.row != start.row).then(|| {
+            (
+                "expected ( after the command name".to_string(),
+                name.row as u32,
+                name.column as u32,
+                start.row as u32,
+                start.column as u32 + 1,
+            )
+        });
+    }
+    children.into_iter().find_map(first_detached_parenthesis)
+}
+
 /// Byte offset of each line start, so a CST position (0-based row, byte column) maps back to
 /// the source.
 fn line_starts(source: &str) -> Vec<usize> {
@@ -237,7 +258,9 @@ fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> 
         .ok_or_else(|| "tree-sitter failed to parse CMake".to_string())?;
     let mut cst = node_to_cst(tree.root_node(), source.as_bytes());
     keep_exact_argument_text(&mut cst, source, &line_starts(source));
-    Ok((cst, first_syntax_error(tree.root_node())))
+    let error = first_syntax_error(tree.root_node())
+        .or_else(|| first_detached_parenthesis(tree.root_node()));
+    Ok((cst, error))
 }
 
 fn contains_error(node: &intentumdiff_plugin_sdk::tree::SemanticNode) -> bool {
@@ -464,13 +487,22 @@ mod tests {
         for invalid in [
             "message(\n\n\nmessage(\"Additional message\")\n",
             "set(var \"\\\n\")\nmessage(\n\n\n",
+            "message\n  (\"Example Message\")\n",
+            "if(A)\n  message\n(a)\nendif()\n",
+            "if\n(A)\nendif()\n",
         ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(invalid)).unwrap();
             let mut errors = Vec::new();
             labels_by_type(&root, "ERROR", &mut errors);
             assert!(!errors.is_empty(), "{invalid:?}: no ERROR node: {root:?}");
         }
-        for valid in [DEFAULT_OLD, DEFAULT_NEW, "message(${var})\n"] {
+        for valid in [
+            DEFAULT_OLD,
+            DEFAULT_NEW,
+            "message(${var})\n",
+            "message (\n  a\n  (b)\n)\n",
+            "if (A\n  AND (B))\nendif ()\n",
+        ] {
             let root: SemanticNode = serde_json::from_str(&process_impl(valid)).unwrap();
             let mut errors = Vec::new();
             labels_by_type(&root, "ERROR", &mut errors);
